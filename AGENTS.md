@@ -39,7 +39,7 @@ Never commit usage databases, transcripts, tokens, real report output, cache fil
 
 ## Pull requests
 
-Sign each commit (`git commit -S`) and confirm GitHub marks it **Verified** before opening a PR. Follow [Submitting a pull request](README.md#submitting-a-pull-request). If signing is unavailable, tell the contributor what failed. Never turn signing off to get past a failed commit. The signature workflow runs in the base repository context; keep it metadata-only and never check out a PR branch or execute contributor code there.
+Sign each commit (`git commit -S`) and confirm GitHub marks it **Verified** before opening a PR. Follow [Submitting a pull request](README.md#submitting-a-pull-request). If signing is unavailable, tell the contributor what failed. Never turn signing off to get past a failed commit. The signature workflow uses `pull_request` with a read-only token and GitHub metadata only. Never check out a PR branch or execute contributor code there. `pull_request_target` fails at startup in this organization.
 
 ## Where to change behavior
 
