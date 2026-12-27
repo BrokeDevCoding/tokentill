@@ -1,0 +1,67 @@
+namespace tokentill
+
+test "compare stable tags numerically and reject malformed or preview versions" {
+    assert newer("v0.10.0", "v0.9.99")
+    assert newer("v1.0.0", "v0.12.30")
+    assert !newer("v1.3.4", "v1.3.4")
+    assert !newer("v1.3.4", "v1.3.5")
+    for tag in ["v9.0", "v9.0.0-rc1", "v9.0.0/other", "v9.0.0.0", "v09.0.0", "v9.0.", ""] {
+        assert version_parts(tag).is_none()
+        assert download_url(tag, true) == "$RELEASES/latest"
+    }
+    assert release_tag(r#"{"tag_name":"v2.1.0","url":"https://example.invalid"}"#) == "v2.1.0"
+    assert release_tag("not JSON").is_empty()
+}
+
+test "update downloads stay on GitHub and match the selected app" {
+    let base = "https://github.com/BrokeDevCoding/tokentill/releases/download/v90.0.2"
+    assert download_url("v90.0.2", true).starts_with("$base/TokenTill-Desktop-90.0.2-")
+    assert download_url("v90.0.2", false).starts_with("$base/tokentill-cli-90.0.2-")
+    assert download_url("v$VERSION", false) == "$RELEASES/latest"
+}
+
+test "automatic checks reuse cached releases for a day and manual checks bypass them" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test, std.sys.MemFs } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/cache")?
+        let path = "/cache/release.json"
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let entry = std.json.encode(ReleaseCheck { at: now, tag: "v90.0.2" })
+        let cmd = std.sys.command("no-network")
+        save(path, entry)?
+        assert check_release("/cache", false, cmd) == "v90.0.2"
+        assert check_release("/cache", true, cmd).is_empty()
+        save(path, entry)?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
+        assert check_release("/cache", false, cmd).is_empty()
+    }
+}
+
+test "live checks announce an update independently of the usage scan" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Clock.Test.reset()
+        let updates = Updater {
+            requests: std.sync.Channel.new<UpdateRequest>(1), replies: std.sync.Channel.new<UpdateReply>(1),
+        }
+        defer std.sync.Channel.release(move updates.requests)
+        defer std.sync.Channel.release(move updates.replies)
+        let state = Dashboard { opts: Options { mode: .Watch }, loading: true }
+        assert update_tick(mut state, updates)
+        assert updates.requests.recv()? is .Check(false)
+        state.update_requested = true
+        let _ = updates.replies.try_send(.Checked("v90.0.2"))
+        assert update_tick(mut state, updates)
+        assert state.available == "v90.0.2"
+        assert state.loading
+        assert screen(state, 0, 24, 80).contains("v90.0.2 available")
+        assert !update_tick(mut state, updates)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
+        assert update_tick(mut state, updates)
+        assert updates.requests.recv()? is .Check(false)
+        let _ = updates.replies.try_send(.Checked(""))
+        assert update_tick(mut state, updates)
+        assert state.available == "v90.0.2"
+        state.report = .Some(sample()?)
+        assert screen(state, 0, 12, 42).lines().len() <= 12
+    }
+}

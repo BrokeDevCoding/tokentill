@@ -1,0 +1,106 @@
+namespace tokentill
+
+@derive(Copy, Eq)
+priv enum Period { Day, Week, Month }
+
+priv fn title(period: Period) -> str {
+    match period {
+        .Day => "Today",
+        .Week => "Last 7 days",
+        .Month => "This month",
+    }
+}
+
+@derive(std.Json)
+priv struct Row {
+    provider: str
+    model: str
+    cost: f64
+    priced: bool = true
+}
+
+@derive(std.Json)
+priv struct Report {
+    period: str
+    rows: Vec<Row> = []
+    messages: u64 = 0
+    cost: f64 = 0.0
+    partial: bool = false
+    scanned_at: str
+}
+
+priv fn record(mut report: Report, provider: str, model: str, amount: Option<f64>) {
+    let cost = amount ?? 0.0
+    if !cost.is_finite() || cost < 0.0 || cost > 1.0e16 {
+        report.partial = true
+        return
+    }
+    report.messages += 1
+    report.cost += cost
+    report.partial = report.partial || amount.is_none()
+    for row in mut report.rows {
+        if row.provider == provider && row.model == model {
+            row.cost += cost
+            row.priced = row.priced || amount.is_some()
+            return
+        }
+    }
+    report.rows.push(Row { provider: provider.clone(), model: model.clone(), cost, priced: amount.is_some() })
+}
+
+priv fn sort_report(mut report: Report) {
+    report.rows.sort_by { a, b =>
+        if a.cost > b.cost { .Less }
+        else if a.cost < b.cost { .Greater }
+        else { a.model.cmp(b.model) }
+    }
+}
+
+priv const WARNING: str = "Some usage or prices are missing."
+
+priv fn row_cost(row: Row) -> str {
+    if row.priced { money(row.cost) } else { "Unpriced" }
+}
+
+priv fn money(cost: f64) -> str {
+    if !cost.is_finite() || cost < 0.0 || cost > 1.0e16 { return "N/A" }
+    let cents = (cost * 100.0).round().to_u64()
+    "$$${cents / 100}.${cents / 10 % 10}${cents % 10}"
+}
+
+priv fn provider_name(id: str) -> str {
+    match id {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "ollama" => "Ollama",
+        "ollama_cloud" | "ollama-cloud" => "Ollama Cloud",
+        "google" => "Google",
+        "opencode" => "OpenCode",
+        "nvidia" => "NVIDIA",
+        _ => clean(id),
+    }
+}
+
+priv fn model_name(id: str) -> str {
+    match id {
+        "claude-opus-5-6" => "Claude Opus 5.6",
+        "claude-opus-5-5" => "Claude Opus 5.5",
+        "claude-opus-5-5-fast" => "Claude Opus 5.5 Fast",
+        "claude-opus-5" => "Claude Opus 5",
+        "claude-sonnet-5-5" => "Claude Sonnet 5.5",
+        "claude-haiku-5-5" => "Claude Haiku 5.5",
+        "gpt-6.3-astra" => "GPT-6.3 Astra",
+        "qwen2.5-coder:7b" => "Qwen 2.5 Coder",
+        "deepseek-v4.1-flash:1214" => "DeepSeek V4.1 Flash",
+        "glm-5.2:cloud" => "GLM 5.2 Cloud",
+        _ => clean(id),
+    }
+}
+
+// Don't pass terminal escape sequences from a session log to the screen.
+priv fn clean(s: str) -> str {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return "[invalid name]" }
+    }
+    s.clone()
+}

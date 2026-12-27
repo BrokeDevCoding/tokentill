@@ -1,0 +1,89 @@
+namespace tokentill
+
+priv struct Dashboard {
+    opts: Options
+    report: Option<Report> = .None
+    updated: str = ""
+    error: str = ""
+    due: u64 = 0
+    loading: bool = false
+    started: u64 = 0
+    elapsed_seconds: u64 = 0
+    generation: u64 = 0
+    cached: bool = false
+    midnight_ms: i64 = 0
+    update_due: u64 = 0
+    checking: bool = false
+    check_failed: bool = false
+    manual_check: bool = false
+    update_requested: bool = false
+    available: str = ""
+    update_message: str = ""
+}
+
+priv fn select_period(mut state: Dashboard, period: Period) {
+    if state.opts.period != period {
+        state.report = .None
+        state.updated = ""
+        state.cached = false
+        state.opts.period = period
+    }
+    state.due = 0
+}
+
+priv fn finish(mut state: Dashboard, move result: Result<Report, str>) needs { std.sys.Clock } {
+    state.loading = false
+    match move result {
+        .Err(message) => state.error = message,
+        .Ok(report) => {
+            let now = std.time.parse_rfc3339(report.scanned_at) ?? std.sys.Clock.wall()
+            state.report = .Some(report)
+            state.cached = false
+            let local = std.time.local(now) ?? std.time.utc(now)
+            state.updated = std.time.format_civil(local, "%H:%M:%S")
+            state.error = ""
+        },
+    }
+}
+
+priv fn advance(mut state: Dashboard, cache: str, requests: std.sync.Channel<Request>, results: std.sync.Channel<Response>)
+    needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall()
+    if wall.ns / 1_000_000 >= state.midnight_ms {
+        state.midnight_ms = span(state.opts.period, wall).until
+        state.due = 0
+        state.report = .None
+        state.updated = ""
+        state.cached = false
+    }
+    if state.due == 0 || (!state.loading && now >= state.due) {
+        if state.report.is_none() && !state.opts.fresh {
+            if cached(cache, state.opts.period, wall, true) is .Some(report) {
+                finish(mut state, .Ok(report))
+                state.cached = true
+            }
+        }
+        state.started = now
+        state.elapsed_seconds = 0
+        state.due = now + state.opts.minutes * 60_000_000_000
+        state.error = ""
+        state.generation += 1
+        state.loading = true
+        let _ = requests.try_send(Request { period: state.opts.period, generation: state.generation })
+    }
+    if !state.loading { return }
+    state.elapsed_seconds = (now - state.started) / 1_000_000_000
+    loop {
+        let .Ok(response) = results.try_recv() else { break }
+        if response.generation == state.generation { finish(mut state, response.result) }
+    }
+}
+
+priv fn status(state: Dashboard) -> str {
+    let detail = if state.loading { "Scanning local AI usage… ${state.elapsed_seconds}s" }
+        else if !state.error.is_empty() { state.error.clone() }
+        else { "Refresh every ${state.opts.minutes} min" }
+    let label = if state.cached { "Cached" } else { "Updated" }
+    if state.updated.is_empty() { detail } else { "$label ${state.updated}  ·  $detail" }
+}

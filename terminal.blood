@@ -1,0 +1,72 @@
+namespace tokentill
+
+priv fn screen(state: Dashboard, offset: u64, height: u64, width: u64) -> str {
+    let out = "\x1b[H\x1b[2J"
+    if width < 42 || height < 12 {
+        out.push("Enlarge pane to 42x12 · Q quit")
+        return out
+    }
+    if state.report is .Some(report) {
+        let text = table(report, width, offset, height - 11)
+        out.push(text.replace("\n", "\r\n"))
+        if report.partial { out.push("\r\n\x1b[33m${pad(WARNING, width)}\x1b[0m") }
+    } else {
+        out.push("$APP_NAME · ${title(state.opts.period)}")
+    }
+    let notice = if state.check_failed { "Check failed · U open GitHub releases" }
+        else if !state.update_message.is_empty() { state.update_message.clone() }
+        else if !state.available.is_empty() { "TokenTill ${state.available} available · U download" }
+        else if state.checking && state.manual_check { "Checking for updates…" } else { "" }
+    out.push("\r\n${pad(notice, width)}\r\n${pad(status(state), width)}\r\n")
+    out.push("\x1b[36mD day W week M mo R scan U update Q quit\x1b[0m")
+    out
+}
+
+priv fn watch(opts: Options, cache: str, requests: std.sync.Channel<Request>, results: std.sync.Channel<Response>, updates: Updater) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Tty }
+    fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || std.os.term_exit_enter_raw(0, 1) != 0 {
+        std.sys.Stdio.eprintln("--watch requires an interactive terminal.")
+        return 2
+    }
+    defer { let _ = std.os.term_exit_finish_for(1, 1) }
+    if std.os.term_exit_step_for(1, 1, "\x1b[?1049h\x1b[?25l", "\x1b[?25h\x1b[?1049l") != 0 { return 1 }
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let state = Dashboard { opts }
+    let offset: u64 = 0
+    let previous = ""
+    loop {
+        advance(mut state, cache, requests, results)
+        let _ = update_tick(mut state, updates)
+        let size = std.sys.Tty.winsize(fd)?
+        let height = size.rows.to_u64()
+        let page = std.num.max(height, 12) - 11
+        let count = if state.report is .Some(report) { report.rows.len() } else { 0 }
+        offset = std.num.min(offset, std.num.max(count, page) - page)
+        let frame = screen(state, offset, height, size.cols.to_u64())
+        if frame != previous {
+            std.sys.Stdio.write_out(frame)?
+            previous = frame
+        }
+        let ready = std.os.term_poll(0, std.os.POLLIN, if state.loading { 150 } else { 1000 })
+        if ready == -std.os.EINTR { continue }
+        if ready < 0 { return 1 }
+        if ready == 0 { continue }
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { return 0 }
+        let key = bytes.to_str() ?? ""
+        match key {
+            "q" | "Q" | "\x03" => return 0,
+            "r" | "R" => state.due = 0,
+            "u" | "U" => state.update_requested = true,
+            "j" | "\x1b[B" => offset += 1,
+            "k" | "\x1b[A" => if offset > 0 { offset -= 1 },
+            "d" | "D" => select_period(mut state, .Day),
+            "w" | "W" => select_period(mut state, .Week),
+            "m" | "M" => select_period(mut state, .Month),
+            _ => (),
+        }
+        if state.due == 0 { offset = 0 }
+    }
+}

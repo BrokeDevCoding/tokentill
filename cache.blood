@@ -1,0 +1,94 @@
+namespace tokentill
+
+@derive(Copy)
+priv struct Span {
+    first: i64
+    until: i64
+}
+
+// Resolve each midnight independently: a local day can last 23 or 25 hours.
+priv fn midnight(date: std.time.Date) -> i64 needs { std.sys.Clock } {
+    let civil = std.time.days_from_civil(date) * 86400
+    let seconds = civil
+    for _ in 0..2 {
+        let t = std.time.Timestamp { ns: seconds * 1_000_000_000 }
+        seconds = civil - (std.sys.Clock.zone_offset(t) ?? 0)
+    }
+    seconds * 1000
+}
+
+priv fn span(period: Period, now: std.time.Timestamp) -> Span needs { std.sys.Clock } {
+    let today = (std.time.local(now) ?? std.time.utc(now)).date
+    let first = match period {
+        .Day => today,
+        .Week => std.time.add_days(today, -6),
+        .Month => std.time.Date { day: 1, ..today },
+    }
+    Span { first: midnight(first), until: midnight(std.time.add_days(today, 1)) }
+}
+
+priv struct Paths {
+    home: str
+    cache: str
+    opencode: str
+    claude: str
+    codex: str
+    gemini: str
+}
+
+priv fn paths() -> Option<Paths> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if home.is_empty() { return .None }
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
+    let dirs = Paths {
+        home: home.clone(),
+        cache: "",
+        opencode: std.sys.Env.var("OPENCODE_DATA_DIR") ?? "$data/opencode",
+        claude: std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude",
+        codex: std.sys.Env.var("CODEX_HOME") ?? "$home/.codex",
+        gemini: std.sys.Env.var("GEMINI_CLI_HOME") ?? "$home/.gemini",
+    }
+    // A profile switch must never display another profile's snapshot.
+    let profile: Vec<str> = [home, dirs.opencode.clone(), dirs.claude.clone(), dirs.codex.clone(), dirs.gemini.clone()]
+    // Bump this revision when the cache schema or the built-in rates change.
+    dirs.cache = "$cache/tokentill/v2/${std.hash.xxh64(std.json.encode(profile), 0)}"
+    .Some(dirs)
+}
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    {
+        errdefer std.sys.AtomicFile.abort(move f)
+        f.write_all(text)?
+    }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+priv fn cache_path(root: str, period: Period) -> str {
+    match period {
+        .Day => "$root/day.json",
+        .Week => "$root/week.json",
+        .Month => "$root/month.json",
+    }
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    first: i64
+    until: i64
+    report: Report
+}
+
+priv fn cached(root: str, period: Period, now: std.time.Timestamp, live: bool) -> Option<Report>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(cache_path(root, period), 4_000_000) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    let .Ok(saved) = try std.json.decode<Snapshot>(text) else { return .None }
+    let range = span(period, now)
+    if saved.first != range.first || saved.until != range.until || saved.report.period != title(period) { return .None }
+    let .Ok(stamp) = try std.time.parse_rfc3339(saved.report.scanned_at) else { return .None }
+    if stamp.ns < 0 || stamp.ns > now.ns || stamp.ns / 1_000_000 < range.first ||
+       (!live && now.ns - stamp.ns >= 900_000_000_000) { return .None }
+    .Some(saved.report)
+}

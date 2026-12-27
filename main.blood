@@ -1,0 +1,198 @@
+namespace tokentill
+
+priv const APP_NAME: str = "TokenTill"
+
+priv const USAGE: str = """
+TokenTill · Keep tabs on your AI spending.
+
+Usage: tokentill [--daily | --weekly | --monthly] [--json | --watch | --gui]
+                 [--fresh] [--refresh MINUTES]
+       tokentill --version | --check-update | --update
+
+Print estimated costs from local AI usage records.
+  --daily      Today (default)
+  --weekly     Last 7 days
+  --monthly    Current calendar month
+  --json       Print a machine-readable report
+  --fresh      Scan now even if a recent summary is available
+  --watch      Live terminal dashboard (D/W/M: period, R: refresh, U: update, Q: quit)
+  --gui        Open the desktop dashboard
+  --refresh    Minutes between live scans (1–1440, default 15)
+  --version    Show the installed version
+  --check-update  Check GitHub for a newer stable release
+  --update     Open the CLI download in your browser and show install instructions
+  --help       Show this help
+"""
+
+@derive(Copy, Eq)
+priv enum Mode { Table, Json, Watch, Gui }
+
+@derive(Copy)
+priv struct Options {
+    period: Period = .Day
+    mode: Mode = .Table
+    minutes: u64 = 15
+    fresh: bool = false
+}
+
+priv fn options(args: Vec<str>) -> Option<Options> {
+    let opts = Options {}
+    let period_set = false
+    let refresh_set = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--fresh" => opts.fresh = true,
+            "--daily" | "--weekly" | "--monthly" => {
+                if period_set { return .None }
+                period_set = true
+                if arg == "--weekly" { opts.period = .Week }
+                if arg == "--monthly" { opts.period = .Month }
+            },
+            "--json" | "--watch" | "--gui" => {
+                if opts.mode != .Table { return .None }
+                opts.mode = match arg {
+                    "--json" => .Json,
+                    "--watch" => .Watch,
+                    _ => .Gui,
+                }
+            },
+            "--refresh" => {
+                i += 1
+                if refresh_set || i == args.len() { return .None }
+                refresh_set = true
+                opts.minutes = std.num.parse_u64(args[i]) ?? 0
+                if opts.minutes == 0 || opts.minutes > 1440 { return .None }
+            },
+            _ => return .None,
+        }
+        i += 1
+    }
+    if refresh_set && (opts.mode == .Table || opts.mode == .Json) { return .None }
+    .Some(opts)
+}
+
+priv fn progress(elapsed_ns: u64) -> str {
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let icon = frames[elapsed_ns / 100_000_000 % frames.len()]
+    "\r$icon Scanning local AI usage… ${elapsed_ns / 1_000_000_000}s"
+}
+
+priv fn wait_report(period: Period, requests: std.sync.Channel<Request>, results: std.sync.Channel<Response>)
+    -> Result<Report, str> needs { std.sys.Stdio, std.sys.Clock } {
+    let tty = std.sys.Stdio.is_tty(2)
+    let start = std.sys.Clock.now()
+    defer { if tty { std.sys.Stdio.write_err_bytes("\r\x1b[2K") ?? () } }
+    let _ = requests.try_send(Request { period, generation: 1 })
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if tty { std.sys.Stdio.write_err_bytes(progress(elapsed)) ?? () }
+        if results.recv_timeout(100_000_000) is .Ok(response) {
+            return response.result
+        }
+        if elapsed > 300_000_000_000 { return .Err("Local scan timed out.") }
+    }
+}
+
+priv fn print_report(report: Report, mode: Mode) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if mode == .Json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    } else {
+        std.sys.Stdio.write_out("${table(report)}\n")?
+        if report.partial { std.sys.Stdio.eprintln(WARNING) }
+    }
+}
+
+priv fn once(opts: Options, requests: std.sync.Channel<Request>, results: std.sync.Channel<Response>)
+    -> u8 needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    match wait_report(opts.period, requests, results) {
+        .Err(message) => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+        .Ok(report) => {
+            print_report(report, opts.mode)?
+            0
+        },
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.write_out("TokenTill v$VERSION\n")?
+            return 0
+        }
+        let .Some(dirs) = paths() else {
+            std.sys.Stdio.eprintln("Set HOME or USERPROFILE to locate local usage records.")
+            return 1
+        }
+        if args.len() == 1 && (args[0] == "--check-update" || args[0] == "--update") {
+            return cli_updates(dirs.cache, true, args[0] == "--update")
+        }
+        let .Some(opts) = options(args) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        if !opts.fresh && (opts.mode == .Table || opts.mode == .Json) {
+            if cached(dirs.cache, opts.period, std.sys.Clock.wall(), false) is .Some(report) {
+                print_report(report, opts.mode)?
+                if opts.mode == .Table && std.sys.Stdio.is_tty(2) {
+                    let stamp = std.time.parse_rfc3339(report.scanned_at) ?? std.sys.Clock.wall()
+                    let local = std.time.local(stamp) ?? std.time.utc(stamp)
+                    std.sys.Stdio.eprintln("Cached at ${std.time.format_civil(local, "%H:%M:%S")} · Use --fresh to rescan.")
+                    let _ = cli_updates(dirs.cache, false, false)
+                }
+                return 0
+            }
+        }
+        let code = provide { std.tasks.PoolTasks } { run(opts, dirs) }
+        if code == 0 && opts.mode == .Table { let _ = cli_updates(dirs.cache, false, false) }
+        code
+    }
+}
+
+pub fn launch_desktop() -> u8
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc, ui.WindowHost, std.tasks.Tasks, std.sys.Process } {
+    let .Some(dirs) = paths() else { return 1 }
+    run(Options { mode: .Gui }, dirs)
+}
+
+priv fn run(opts: Options, dirs: Paths) -> u8
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc, ui.WindowHost, std.tasks.Tasks, std.sys.Process } {
+    let requests = std.sync.Channel.new<Request>(0)
+    let results = std.sync.Channel.new<Response>(0)
+    defer std.sync.Channel.release(move requests)
+    defer std.sync.Channel.release(move results)
+    let code: u8 = 1
+    scope {
+        let scanner = fork { worker(dirs, requests, results) }
+        let outcome = if opts.mode == .Gui || opts.mode == .Watch {
+            let updates = Updater {
+                requests: std.sync.Channel.new<UpdateRequest>(1), replies: std.sync.Channel.new<UpdateReply>(1),
+            }
+            defer std.sync.Channel.release(move updates.requests)
+            defer std.sync.Channel.release(move updates.replies)
+            let cmd = release_command()
+            let disabled = std.sys.Env.var("TOKENTILL_NO_UPDATE_CHECK") == .Some("1")
+            let checker = fork { update_worker(dirs.cache, updates, cmd, disabled) }
+            let result: Result<u8, std.sys.IoError> = if opts.mode == .Gui {
+                .Ok(desktop(opts, dirs.cache, requests, results, updates))
+            } else { try watch(opts, dirs.cache, requests, results, updates) }
+            std.sync.Channel.close(updates.requests)
+            std.tasks.Task.join_ok(move checker)
+            result
+        } else { try once(opts, requests, results) }
+        std.sync.Channel.close(requests)
+        std.tasks.Task.join_ok(move scanner)
+        code = match outcome { .Ok(value) => value, .Err(_) => 1 }
+    }
+    code
+}

@@ -1,0 +1,96 @@
+namespace tokentill
+
+priv fn sample() -> Report fails { std.json.Bad } {
+    let rows = std.json.decode<Vec<Row>>(r#"[{"provider":"anthropic","model":"claude-opus-5-6","cost":3.3916},{"provider":"openai","model":"gpt-6.3-astra","cost":1.9616},{"provider":"ollama","model":"qwen2.5-coder:7b","cost":0.0102},{"provider":"ollama_cloud","model":"deepseek-v4.1-flash:1214","cost":0.0101},{"provider":"ollama","model":"glm-5.2:cloud","cost":0}]"#)?
+    Report { period: "Today", scanned_at: "2026-12-26T12:05:00Z", rows, messages: 123, cost: 5.3735, partial: true }
+}
+
+test "failed refresh retains the last report until the period changes" {
+    provide { std.sys.Clock.Fixed } {
+        let state = Dashboard { opts: Options {} }
+        finish(mut state, .Ok(sample()?))
+        finish(mut state, .Err("Scan failed"))
+        let frame = screen(state, 0, 24, 80)
+        assert frame.contains("TokenTill · Today")
+        assert frame.contains("$$5.37")
+        assert frame.contains("Scan failed")
+        assert frame.contains(WARNING)
+        select_period(mut state, .Month)
+        assert screen(state, 0, 24, 80).contains("TokenTill · This month")
+        assert state.report.is_none()
+        assert state.due == 0
+    }
+}
+
+test "short panes scroll without hiding totals" {
+    let report = sample()?
+    let page = table(report, 52, 2, 2)
+    assert page.contains("3–4 of 5")
+    assert page.contains("$$5.37")
+    assert !page.contains("Anthropic")
+    assert clean("\x1b[2J") == "[invalid name]"
+}
+
+test "desktop draws the same report and handles switching periods" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<u64, Action>()
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let state = Dashboard { opts: Options {}, report: .Some(sample()?), updated: "12:05:00" }
+        assert runner.next(mut state, window, draw, update)
+        assert runner.is_open(1)
+        assert runner.send(mut state, 1, .Select(.Week), update)
+        assert state.opts.period == .Week
+        assert state.report.is_none()
+        assert runner.next(mut state, window, draw, update)
+    }
+}
+
+test "default interval retries a failed scan at 15 minutes" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let requests = std.sync.Channel.new<Request>(0)
+        let results = std.sync.Channel.new<Response>(0)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move results)
+        std.sys.Clock.Test.reset()
+        let state = Dashboard { opts: Options {} }
+        advance(mut state, "/cache", requests, results)
+        let _ = results.try_send(Response { generation: 1, result: .Err("failed") })
+        advance(mut state, "/cache", requests, results)
+        assert !state.error.is_empty()
+        assert state.due == 900_000_000_000
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 899_000_000_000 })
+        advance(mut state, "/cache", requests, results)
+        assert state.due == 900_000_000_000
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        advance(mut state, "/cache", requests, results)
+        assert state.due == 1_800_000_000_000
+    }
+}
+
+test "live view shows the cached period and ignores a superseded scan" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let requests = std.sync.Channel.new<Request>(0)
+        let results = std.sync.Channel.new<Response>(0)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move results)
+        std.sys.Clock.Test.reset()
+        let now = std.sys.Clock.wall()
+        let range = span(.Day, now)
+        let report = sample()?
+        report.scanned_at = std.time.format_rfc3339(now)
+        std.sys.Fs.make_dir_all("/cache")?
+        save("/cache/day.json", std.json.encode(Snapshot { first: range.first, until: range.until, report }))?
+        let state = Dashboard { opts: Options {} }
+        advance(mut state, "/cache", requests, results)
+        assert state.cached && state.loading && state.report.is_some()
+        let _ = results.try_send(Response { generation: state.generation, result: .Ok(sample()?) })
+        select_period(mut state, .Week)
+        advance(mut state, "/cache", requests, results)
+        assert state.report.is_none() && state.loading
+        let week = state.generation
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
+        advance(mut state, "/cache", requests, results)
+        assert state.generation > week
+    }
+}

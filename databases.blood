@@ -1,0 +1,84 @@
+namespace tokentill
+
+// Only project billing fields. The read-only Blood driver also reads SQLite WALs.
+priv const MODERN: str = """
+SELECT json_extract(data,'$.model.providerID'), json_extract(data,'$.model.id'),
+       json_extract(data,'$.cost'), id, json_extract(data,'$.tokens')
+FROM session_message
+WHERE time_created >= ? AND time_created < ? AND type = 'assistant'
+  AND json_extract(data,'$.tokens') IS NOT NULL
+"""
+
+priv const LEGACY: str = """
+SELECT json_extract(data,'$.providerID'), json_extract(data,'$.modelID'),
+       json_extract(data,'$.cost'), id, json_extract(data,'$.tokens')
+FROM message
+WHERE time_created >= ? AND time_created < ?
+  AND json_extract(data,'$.role') = 'assistant' AND json_extract(data,'$.tokens') IS NOT NULL
+"""
+
+priv const CLAW: str = """
+SELECT json_extract(event_json,'$.message.provider'), json_extract(event_json,'$.message.model'),
+       json_extract(event_json,'$.message.usage.cost.total'), NULL, json_extract(event_json,'$.message.usage')
+FROM transcript_events
+WHERE created_at >= ? AND created_at < ?
+  AND json_extract(event_json,'$.message.role') = 'assistant'
+  AND json_extract(event_json,'$.message.model') <> 'automation-result'
+  AND json_extract(event_json,'$.message.usage') IS NOT NULL
+"""
+
+priv fn sql_text(value: bsqlite.OwnedVal) -> str {
+    if value is .Text(bytes) { std.text.from_utf8(bytes) ?? "" } else { "" }
+}
+
+priv fn token_price(model: str, text: str) -> Option<f64> fails { std.json.Bad } {
+    let u = std.json.Cursor.new(text)
+    if u.opt_field("input")?.is_none() && u.opt_field("output")?.is_none() { return .None }
+    let read = u.u64_or("cacheRead", 0)?
+    let write = u.u64_or("cacheWrite", 0)?
+    if u.opt_field("cache")? is .Some(cache) {
+        read = cache.u64_or("read", 0)?
+        write = cache.u64_or("write", 0)?
+    }
+    estimate(model, Tokens {
+        input: u.u64_or("input", 0)?, output: u.u64_or("output", 0)?, read, write,
+    })
+}
+
+priv fn read_rows(mut report: Report, rows: bsqlite.RowSet, mut ids: Set<str>) {
+    for row in rows.rows {
+        let id = sql_text(row.vals[3])
+        if !id.is_empty() && !ids.insert(id) { continue }
+        let provider = sql_text(row.vals[0])
+        let model = sql_text(row.vals[1])
+        if provider.is_empty() || model.is_empty() {
+            report.partial = true
+            continue
+        }
+        let cost: Option<f64> = match row.vals[2] {
+            .Real(v) => .Some(v),
+            .Int(v) => .Some(v.to_f64()),
+            _ => token_price(model, sql_text(row.vals[4])) ?? .None,
+        }
+        record(mut report, provider, model, cost)
+    }
+}
+
+priv fn database(mut report: Report, path: str, range: Span, claw: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [.Int(range.first), .Int(range.until)]
+    let ids: Set<str> = Set.new()
+    if claw {
+        read_rows(mut report, db.query_params(CLAW, params.view_of())?, mut ids)
+    } else {
+        // Prefer the modern record if an upgrade retained both copies.
+        let schema = db.query("SELECT name FROM sqlite_master WHERE name IN ('message','session_message') ORDER BY name DESC")?
+        if schema.rows.is_empty() { fail .Unsupported }
+        for row in schema.rows {
+            let query = if sql_text(row.vals[0]) == "session_message" { MODERN } else { LEGACY }
+            read_rows(mut report, db.query_params(query, params.view_of())?, mut ids)
+        }
+    }
+}

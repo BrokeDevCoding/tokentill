@@ -1,0 +1,200 @@
+namespace tokentill
+
+priv const VERSION: str = "0.1.0"
+priv const RELEASES: str = "https://github.com/BrokeDevCoding/tokentill/releases"
+priv const ENDPOINT: str = "repos/BrokeDevCoding/tokentill/releases/latest"
+
+// GitHub's latest release excludes drafts and prereleases. Only accept the
+// exact tag format used by our workflow, even from the local cache.
+priv fn version_parts(tag: str) -> Option<Vec<u64>> {
+    if !tag.starts_with("v") || tag.len() < 6 || tag.len() > 40 { return .None }
+    let parts = tag[1..tag.len()].clone().split(".")
+    if parts.len() != 3 { return .None }
+    let numbers: Vec<u64> = []
+    for part in parts {
+        let .Some(n): Option<u64> = try std.num.parse_u64(part) else { return .None }
+        if "$n" != part { return .None }
+        numbers.push(n)
+    }
+    .Some(numbers)
+}
+
+priv fn newer(tag: str, current: str) -> bool {
+    let .Some(next) = version_parts(tag) else { return false }
+    let .Some(old) = version_parts(current) else { return false }
+    for i in 0..3 {
+        if next[i] != old[i] { return next[i] > old[i] }
+    }
+    false
+}
+
+priv fn download_url(tag: str, gui: bool) -> str {
+    if !newer(tag, "v$VERSION") { return "$RELEASES/latest" }
+    let version = tag[1..tag.len()]
+    let arch = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" }
+    let suffix = match std.os.target() {
+        .MacOs => "macOS-universal.zip",
+        .Windows => "windows-amd64.zip",
+        .Linux => if gui { "linux-$arch.deb" } else { "linux-$arch.tar.gz" },
+        _ => return "$RELEASES/latest",
+    }
+    let prefix = if gui { "TokenTill-Desktop" } else { "tokentill-cli" }
+    "$RELEASES/download/$tag/$prefix-$version-$suffix"
+}
+
+priv fn open_url(url: str) -> bool needs { std.sys.Process } {
+    let opener = match std.os.target() {
+        .MacOs => "/usr/bin/open",
+        .Windows => "explorer.exe",
+        .Linux => "/usr/bin/xdg-open",
+        _ => return false,
+    }
+    let cmd = std.sys.command(opener)
+    cmd.args = [url.clone()]
+    cmd.timeout_ns = 3_000_000_000
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return false }
+    out.status == .Code(0)
+}
+
+priv fn release_tag(text: str) -> str {
+    let .Ok(tag) = try std.json.Cursor.new(text).str_or("tag_name", "") else { return "" }
+    if version_parts(tag).is_some() { tag } else { "" }
+}
+
+priv fn release_command() -> std.sys.Command needs { std.sys.Env } {
+    // Public metadata only. -q must come first to ignore local curl config.
+    let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    let cmd = std.sys.command(if std.os.windows() { "$root\\System32\\curl.exe" } else { "/usr/bin/curl" })
+    cmd.args = ["-q", "-fsS", "--max-filesize", "1048576", "https://api.github.com/$ENDPOINT"]
+    cmd.timeout_ns = 3_000_000_000
+    cmd
+}
+
+priv fn latest_tag(cmd: std.sys.Command) -> str needs { std.sys.Process } {
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return "" }
+    if out.status != .Code(0) { return "" }
+    release_tag(out.stdout)
+}
+
+@derive(std.Json)
+priv struct ReleaseCheck {
+    at: i64
+    tag: str
+}
+
+priv fn last_check(path: str) -> Option<ReleaseCheck> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 1024) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    let .Ok(saved) = try std.json.decode<ReleaseCheck>(text) else { return .None }
+    if !saved.tag.is_empty() && version_parts(saved.tag).is_none() { return .None }
+    .Some(saved)
+}
+
+priv fn check_release(cache: str, force: bool, cmd: std.sys.Command) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let file = "$cache/release.json"
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if !force {
+        if last_check(file) is .Some(saved) {
+            if saved.at >= 0 && saved.at <= now && now - saved.at < 86400 { return saved.tag }
+        }
+    }
+    let tag = latest_tag(cmd)
+    std.sys.Fs.make_dir_all(cache) ?? ()
+    save(file, std.json.encode(ReleaseCheck { at: now, tag: tag.clone() })) ?? ()
+    tag
+}
+
+priv fn cli_updates(cache: str, manual: bool, download: bool) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !manual && (!std.sys.Stdio.is_tty(2) || !std.sys.Stdio.is_tty(1) ||
+        std.sys.Env.var("TOKENTILL_NO_UPDATE_CHECK") == .Some("1")) { return 0 }
+    let tag = check_release(cache, manual, release_command())
+    if tag.is_empty() {
+        if !manual { return 0 }
+        std.sys.Stdio.eprintln("Cannot check GitHub. See $RELEASES/latest")
+        if download { let _ = open_url("$RELEASES/latest") }
+        return 1
+    }
+    if !newer(tag, "v$VERSION") {
+        if manual { std.sys.Stdio.eprintln("TokenTill v$VERSION is up to date.") }
+        return 0
+    }
+    if download {
+        let url = download_url(tag, false)
+        std.sys.Stdio.eprintln("Download $tag, then replace the old CLI folder with the extracted files: $url")
+        if !open_url(url) {
+            std.sys.Stdio.eprintln("Could not open a browser. Use the download link above.")
+            return 1
+        }
+    } else {
+        std.sys.Stdio.eprintln("TokenTill $tag available. Run tokentill --update to download it.")
+    }
+    0
+}
+
+// The live views share a background checker independent of the usage scanner.
+priv enum UpdateRequest { Check(bool), Open(str) }
+priv enum UpdateReply { Checked(str), Opened(bool) }
+
+priv struct Updater {
+    requests: std.sync.Channel<UpdateRequest>
+    replies: std.sync.Channel<UpdateReply>
+}
+
+priv fn update_worker(cache: str, updates: Updater, cmd: std.sys.Command, disabled: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let .Ok(request) = try updates.requests.recv() else { break }
+        if updates.requests.is_closed() { break }
+        let reply: UpdateReply = match request {
+            .Check(manual) => .Checked(if disabled && !manual { "" } else { check_release(cache, manual, cmd) }),
+            .Open(url) => .Opened(open_url(url)),
+        }
+        let _ = updates.replies.try_send(reply)
+    }
+}
+
+priv fn update_tick(mut state: Dashboard, updates: Updater) -> bool
+    needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if state.checking { state.update_requested = false }
+    if state.update_requested && (!state.available.is_empty() || state.check_failed) {
+        state.update_requested = false
+        state.checking = true
+        let url = download_url(state.available, state.opts.mode == .Gui)
+        let _ = updates.requests.try_send(.Open(url))
+        return true
+    }
+    if updates.replies.try_recv() is .Ok(reply) {
+        state.checking = false
+        state.check_failed = false
+        state.update_message = ""
+        let .Checked(tag) = reply else {
+            state.update_message = if reply is .Opened(false) { "Open github.com/BrokeDevCoding/tokentill/releases" }
+                else if state.available.is_empty() { "Choose your platform on GitHub." }
+                else if std.os.target() == .Linux && state.opts.mode == .Gui { "Quit and install the downloaded .deb." }
+                else { "Quit, extract the download and replace the old copy." }
+            return true
+        }
+        if newer(tag, "v$VERSION") {
+            state.available = tag.clone()
+        } else if !tag.is_empty() {
+            state.available = ""
+            if state.manual_check { state.update_message = "Up to date." }
+        } else if state.manual_check {
+            state.check_failed = true
+            state.update_message = "Could not check GitHub. Try the releases page."
+        }
+        return true
+    }
+    if !state.checking && (state.update_requested || now >= state.update_due) {
+        state.manual_check = state.update_requested
+        state.update_requested = false
+        state.checking = true
+        state.update_due = now + 86_400_000_000_000
+        let _ = updates.requests.try_send(.Check(state.manual_check))
+        return true
+    }
+    false
+}

@@ -1,0 +1,121 @@
+namespace tokentill
+
+@derive(Copy)
+priv enum Action { Tick, Select(Period), Refresh, Update, Quit }
+
+priv fn window(state: Dashboard, mut shell: ui.app.Shell<u64, Action>) {
+    shell.window_with(1, APP_NAME, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(680.0, 510.0),
+            min: .Some(ui.app.Size.new(600.0, 350.0)),
+        },
+    })
+    shell.on_close(.Quit)
+    let delay = if state.loading { 200_000_000 } else { 1_000_000_000 }
+    shell.every("scan", std.time.Duration { ns: delay }, .Tick)
+}
+
+priv fn update(mut state: Dashboard, move action: Action, mut cmds: ui.Cmds<Action>) {
+    match action {
+        .Select(period) => select_period(mut state, period),
+        .Refresh => state.due = 0,
+        .Update => state.update_requested = true,
+        .Tick => (),
+        .Quit => cmds.quit(),
+    }
+}
+
+priv fn ink(rgb: u32, size: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(ui.Color.from_rgb(rgb, 1.0)),
+        font: ui.Font { size_pt: size, tabular_digits: true },
+    }
+}
+
+priv fn columns(mut v: ui.View<Action>, key: str, item: Option<Row>) {
+    let heading = item.is_none()
+    let text = if heading { ink(0x9AA9BB, 12.0) } else { ink(0xEDF3FA, 15.0) }
+    let style = v.style(text)
+    let number = v.style(ui.Style { text_align: .Some(.Right), ..text })
+    v.row(key, ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        let provider = if item is .Some(row) { provider_name(row.provider) } else { "PROVIDER" }
+        let model = if item is .Some(row) { model_name(row.model) } else { "MODEL" }
+        let cost = if item is .Some(row) { row_cost(row) } else { "ESTIMATED COST" }
+        v.text_box("provider", provider, .Fixed(145.0), .Hug, style)
+        v.text_box("model", model, .Fill, .Hug, style)
+        v.text_box("cost", cost, .Fixed(118.0), .Hug, number)
+    }
+}
+
+priv fn draw(_id: u64, state: Dashboard, mut v: ui.View<Action>) {
+    let accent = ui.Color.from_rgb(0x76E4C5, 1.0)
+    let muted = v.style(ink(0xA9B8C9, 13.0))
+    let amount = v.style(ink(0x76E4C5, 36.0))
+    let heading = v.style(ink(0xF8FAFD, 20.0))
+    let warning = v.style(ink(0xFFCA78, 13.0))
+    let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111923, 1.0)) })
+    let button = ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x253342, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(0x364A60, 1.0)),
+        text_align: .Some(.Center),
+        radius: 7.0,
+        ..ink(0xECF2F7, 14.0)
+    }
+    let normal = v.style(button)
+    let active = v.style(ui.Style {
+        bg: .Some(accent), hover_bg: .Some(accent), color: .Some(ui.Color.from_rgb(0x10201F, 1.0)), ..button
+    })
+    v.col("dashboard", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(24.0), style: panel }) { mut v =>
+        v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("brand", APP_NAME, .Fill, .Hug, heading)
+            for period in [Period.Day, Period.Week, Period.Month] {
+                let style = if state.opts.period == period { active } else { normal }
+                v.button_box(title(period), title(period), .Fixed(98.0), .Fixed(32.0), style, .Select(period))
+            }
+            v.button_box("refresh", "Refresh", .Fixed(84.0), .Fixed(32.0), normal, .Refresh)
+        }
+        if state.report is .Some(report) {
+            v.row("summary", ui.Box { gap: 15.0, align: .Center }) { mut v =>
+                v.text("amount", money(report.cost), amount)
+                v.text("messages", "Estimated USD  ·  ${report.messages} messages", muted)
+            }
+            columns(mut v, "labels", .None)
+            v.scroll("models", ui.Box { h: .Fill }) { mut v =>
+                if report.rows.is_empty() { v.text("empty", "No usage recorded for this period.", muted) }
+                for i in 0..report.rows.len() {
+                    columns(mut v, "row$i", report.rows.get_cloned(i))
+                }
+            }
+            if report.partial { v.text("warning", WARNING, warning) }
+        }
+        v.text("status", status(state), if state.error.is_empty() { muted } else { warning })
+        v.row("updates", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let label = if !state.available.is_empty() { "Download ${state.available}" }
+                else if state.check_failed { "Open releases" }
+                else if state.checking { "Checking…" } else { "Check for updates" }
+            v.text("version", "v$VERSION", muted)
+            v.button_box("update", label, .Fixed(152.0), .Fixed(30.0),
+                if state.available.is_empty() { normal } else { active }, .Update)
+            v.text_box("notice", state.update_message, .Fill, .Hug, muted)
+        }
+    }
+}
+
+priv fn desktop(opts: Options, cache: str, requests: std.sync.Channel<Request>, results: std.sync.Channel<Response>, updates: Updater) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let runner = ui.app.Runner.open<u64, Action>()
+    defer runner.close()
+    let state = Dashboard { opts }
+    loop {
+        let loading = state.loading
+        let due = state.due
+        let elapsed = state.elapsed_seconds
+        advance(mut state, cache, requests, results)
+        if update_tick(mut state, updates) || due != state.due || loading != state.loading || elapsed != state.elapsed_seconds {
+            runner.invalidate_all()
+        }
+        if !runner.next(mut state, window, draw, update) { break }
+        if runner.has_open_error(1) { return 2 }
+    }
+    if runner.has_open_error(1) { 2 } else { 0 }
+}

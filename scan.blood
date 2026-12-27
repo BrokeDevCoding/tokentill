@@ -1,0 +1,153 @@
+namespace tokentill
+
+@derive(Copy)
+priv struct Request {
+    period: Period
+    generation: u64
+}
+
+priv struct Response {
+    generation: u64
+    result: Result<Report, str>
+}
+
+priv fn interrupted(requests: std.sync.Channel<Request>) -> bool {
+    requests.is_closed() || requests.len() != 0
+}
+
+priv struct Scan {
+    range: Span
+    report: Report
+    cache: str
+    seen: Set<u64> = Set.new<u64>()
+    failures: u64 = 0
+}
+
+@derive(std.Json)
+priv struct FileCache {
+    modified: i64
+    size: u64
+    entries: Vec<Usage>
+}
+
+priv fn previous_entries(path: str, info: std.sys.Stat) -> Option<Vec<Usage>> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 32_000_000) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    let .Ok(file) = try std.json.decode<FileCache>(text) else { return .None }
+    if file.modified != info.modified.ns || file.size != info.len { return .None }
+    .Some(file.entries)
+}
+
+priv fn include_entries(mut scan: Scan, entries: Vec<Usage>) {
+    for e in entries {
+        if e.at <= 0 { scan.report.partial = true }
+        if e.at < scan.range.first || e.at >= scan.range.until { continue }
+        if e.fingerprint != 0 && !scan.seen.insert(e.fingerprint) { continue }
+        record(mut scan.report, e.provider, e.model, e.cost)
+    }
+}
+
+priv fn source(mut scan: Scan, path: str, client: Client, requests: std.sync.Channel<Request>)
+    needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, std.compress.zstd.Error } {
+    if client is .OpenCode { return database(mut scan.report, path, scan.range, false)? }
+    if client is .OpenClaw && path.ends_with(".sqlite") {
+        return database(mut scan.report, path, scan.range, true)?
+    }
+    let info = std.sys.Fs.stat(path)?
+    if info.modified.ns / 1_000_000 < scan.range.first { return }
+    let key = "${scan.cache}/file-${info.dev}-${info.inode}.json"
+    let reuse = info.len >= 1_048_576 || path.ends_with(".zst")
+    if reuse {
+        if previous_entries(key, info) is .Some(entries) {
+            include_entries(mut scan, entries)
+            return
+        }
+    }
+    let log = read_log(path, client, requests)?
+    if interrupted(requests) { return }
+    include_entries(mut scan, log.entries)
+    if log.partial { scan.report.partial = true }
+    if reuse && !log.partial {
+        let file = FileCache { modified: info.modified.ns, size: info.len, entries: log.entries }
+        save(key, std.json.encode(file)) ?? ()
+    }
+}
+
+priv fn accepts(client: Client, name: str) -> bool {
+    match client {
+        .Claude => name.ends_with(".jsonl"),
+        .Codex => name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"),
+        .Gemini => name.starts_with("session-") && name.ends_with(".json"),
+        .OpenCode => name.starts_with("opencode") && name.ends_with(".db"),
+        .OpenClaw => name == "openclaw-agent.sqlite" || name.ends_with(".jsonl"),
+    }
+}
+
+priv fn walk(mut scan: Scan, root: str, client: Client, requests: std.sync.Channel<Request>, depth: u64 = 0)
+    needs { std.sys.Fs } {
+    if interrupted(requests) { return }
+    let files = match try std.sys.Fs.list(root) {
+        .Ok(items) => items,
+        .Err(e) => {
+            if !(e.kind is .NotFound) { scan.failures += 1 }
+            return
+        },
+    }
+    // Newer OpenClaw installations import session logs into the agent database.
+    let has_db = client is .OpenClaw && (for f in files {
+        if f.name == "openclaw-agent.sqlite" { break true }
+    } else { false })
+    for f in files {
+        if interrupted(requests) { return }
+        let path = "$root/${f.name}"
+        if has_db && f.name != "openclaw-agent.sqlite" { continue }
+        if f.kind is .Dir && depth < 10 && !(client is .OpenCode) {
+            walk(mut scan, path, client, requests, depth + 1)
+        } else if f.kind is .File && accepts(client, f.name) {
+            if client is .OpenClaw && f.name.ends_with(".jsonl") && !root.ends_with("/sessions") { continue }
+            let result: Option<()> = try source(mut scan, path, client, requests)
+            if result.is_none() { scan.failures += 1 }
+        }
+    }
+}
+
+priv fn collect(paths: Paths, period: Period, requests: std.sync.Channel<Request>) -> Result<Report, str>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let range = span(period, now)
+    let scan = Scan {
+        range, cache: paths.cache.clone(),
+        report: Report { period: title(period), scanned_at: std.time.format_rfc3339(now) },
+    }
+    std.sys.Fs.make_dir_all(paths.cache) ?? ()
+    walk(mut scan, paths.opencode, .OpenCode, requests)
+    walk(mut scan, "${paths.home}/.openclaw/agents", .OpenClaw, requests)
+    walk(mut scan, "${paths.claude}/projects", .Claude, requests)
+    walk(mut scan, "${paths.claude}/transcripts", .Claude, requests)
+    walk(mut scan, "${paths.codex}/sessions", .Codex, requests)
+    walk(mut scan, "${paths.codex}/archived_sessions", .Codex, requests)
+    walk(mut scan, "${paths.gemini}/tmp", .Gemini, requests)
+    if interrupted(requests) { return .Err("Scan cancelled.") }
+    if scan.failures > 0 {
+        if scan.report.messages == 0 { return .Err("Could not read local usage records.") }
+        scan.report.partial = true
+    }
+    sort_report(mut scan.report)
+    let snapshot = Snapshot { first: range.first, until: range.until, report: scan.report }
+    if scan.failures == 0 {
+        save(cache_path(paths.cache, period), std.json.encode(snapshot)) ?? ()
+    }
+    .Ok(snapshot.report)
+}
+
+priv fn worker(paths: Paths, requests: std.sync.Channel<Request>, results: std.sync.Channel<Response>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let .Ok(req) = try requests.recv() else { break }
+        if interrupted(requests) { continue }
+        let result = collect(paths, req.period, requests)
+        if !interrupted(requests) {
+            let _ = results.try_send(Response { generation: req.generation, result })
+        }
+    }
+}

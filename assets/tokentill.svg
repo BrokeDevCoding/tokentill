@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="name">
+  <title id="name">TokenTill: a receipt shaped like a T in a mint cash register</title>
+  <rect width="1024" height="1024" rx="222" fill="#111923"/>
+  <g transform="translate(0 24)">
+    <path fill="#fff8e5" d="M342 230l34-24 34 24 34-24 34 24 34-24 34 24 34-24 34 24 34-24 34 24v298H552V338h86q10 0 10-10v-42q0-10-10-10H386q-10 0-10 10v42q0 10 10 10h86v190H342Z"/>
+    <path fill="#76e4c5" d="M326 410h-28q-29 0-36 30l-36 150q-2 9 7 9h558q9 0 7-9l-36-150q-7-30-36-30h-28v118h16a9 9 0 0 1 0 18H310a9 9 0 0 1 0-18h16Z"/>
+    <rect x="192" y="616" width="640" height="139" rx="32" fill="#76e4c5"/>
+    <rect x="418" y="666" width="188" height="39" rx="19.5" fill="#111923"/>
+  </g>
+</svg>

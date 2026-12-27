@@ -1,0 +1,40 @@
+namespace tokentill
+
+// USD per million tokens. Inputs here exclude reads and writes. Recorded
+// costs take precedence; this table is for clients that log tokens alone.
+@derive(Copy)
+priv struct Tokens {
+    input: u64
+    output: u64
+    read: u64 = 0
+    write: u64 = 0
+    hour: u64 = 0
+}
+
+priv fn estimate(model: str, t: Tokens) -> Option<f64> {
+    let context = t.input.to_f64() + t.read.to_f64() + t.write.to_f64() + t.hour.to_f64()
+    let (input, output, read): (f64, f64, f64) = match model {
+        "claude-opus-5-6" | "claude-opus-5-5" => (4.0, 20.0, 0.2),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => (2.0, 10.0, 0.1),
+        "claude-haiku-5-5" => if context > 100000.0 { (0.5, 2.5, 0.05) } else { (0.1, 0.5, 0.01) },
+        "claude-opus-5" | "claude-opus-4-6" | "claude-opus-4-5" | "claude-opus-4-5-20251101" => (5.0, 25.0, 0.5),
+        "claude-sonnet-5" => (2.0, 10.0, 0.2),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929" | "claude-sonnet-4-20250514" => (3.0, 15.0, 0.3),
+        "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => (1.0, 5.0, 0.1),
+        "gpt-6.3-astra" => (8.0, 40.0, 0.4),
+        "gpt-6.1-sol" | "gpt-6.2-sol" => (2.0, 10.0, 0.1),
+        "gpt-6-astra" => (10.0, 50.0, 1.0),
+        "gpt-5.6-sol" | "gpt-5.5" => (5.0, 30.0, 0.5),
+        "gpt-5.4" => (2.5, 15.0, 0.25),
+        "gpt-5.3-codex" | "gpt-5.2-codex" | "gpt-5.2" => (1.75, 14.0, 0.175),
+        "gpt-5-codex" | "gpt-5.1-codex" | "gpt-5" => (1.25, 10.0, 0.125),
+        "gemini-2.5-pro" => if context > 200000.0 { (2.5, 15.0, 0.25) } else { (1.25, 10.0, 0.125) },
+        "gemini-2.5-flash" => (0.3, 2.5, 0.03),
+        "gemini-3-flash-preview" => (0.5, 3.0, 0.05),
+        _ => return .None,
+    }
+    let long = context > 272000.0 && (model.starts_with("gpt-6") || model == "gpt-5.4" || model == "gpt-5.5" || model == "gpt-5.6-sol")
+    let prompt = input * (t.input.to_f64() + 1.25 * t.write.to_f64() + 2.0 * t.hour.to_f64()) + read * t.read.to_f64()
+    let answer = output * t.output.to_f64()
+    .Some((if long { prompt * 2.0 + answer * 1.5 } else { prompt + answer }) / 1000000.0)
+}

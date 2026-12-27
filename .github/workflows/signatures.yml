@@ -1,0 +1,48 @@
+name: Check pull request signatures
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+# Use only GitHub metadata from the base repository. Never check out, run, or
+# interpolate code from a contributor's branch in this privileged workflow.
+permissions:
+  pull-requests: read
+  statuses: write
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Require every commit to be verified by GitHub
+        run: |
+          set -euo pipefail
+          status() {
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+              -f context='Verified PR commits' -f state="$1" -f description="$2" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+          }
+          status pending 'Checking signatures on all commits'
+          trap 'status error "Unable to verify the complete commit list"' ERR
+          endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          # The REST list endpoint stops at 250. Fail closed if it truncates or
+          # the PR changes while the pages are being fetched.
+          gh api "$endpoint/commits?per_page=100" --paginate --slurp > commits.json
+          gh api "$endpoint" > pr.json
+          jq -e --arg head "$HEAD_SHA" --slurpfile pr pr.json '
+            add | length > 0 and length == $pr[0].commits and
+            .[-1].sha == $head and $pr[0].head.sha == $head
+          ' commits.json >/dev/null
+          if ! jq -e 'add | all(.commit.verification.verified == true)' commits.json >/dev/null; then
+            jq -r 'add[] | select(.commit.verification.verified != true) |
+              "\(.sha): \(.commit.verification.reason)"' commits.json
+            status failure 'Sign unverified commits and push again. See the README.'
+            exit 1
+          fi
+          status success 'GitHub verified every commit signature'

@@ -1,0 +1,32 @@
+namespace tokentill
+
+test "progress moves immediately and counts elapsed seconds" {
+    assert progress(0).contains("Scanning local AI usage… 0s")
+    assert progress(100_000_000) != progress(0)
+    assert progress(35_500_000_000).ends_with("35s")
+}
+
+test "combine clients before rounding, preserve providers and flag unpriced models" {
+    let report = Report { period: "Today", scanned_at: "" }
+    record(mut report, "p", "m", .Some(0.004))
+    record(mut report, "p", "m", .Some(0.004))
+    record(mut report, "q", "m", .Some(2.5))
+    record(mut report, "q", "other", .None)
+    sort_report(mut report)
+    assert report.rows.len() == 3
+    assert report.rows[0].provider == "q"
+    assert money(report.rows[1].cost) == "$$0.01"
+    assert report.partial
+    assert table(report).contains("4 messages")
+    assert table(report).contains("$$2.51")
+    assert table(report).contains("Unpriced")
+}
+
+test "period and output arguments" {
+    assert (options([]) ?? Options { period: .Month }).period == .Day
+    assert (options(["--monthly", "--watch", "--refresh", "5"]) ?? Options {}).minutes == 5
+    assert options(["--weekly", "--daily"]).is_none()
+    assert options(["--refresh", "0", "--gui"]).is_none()
+    assert options(["--watch", "--json"]).is_none()
+    assert (options(["--fresh"]) ?? Options {}).fresh
+}

@@ -1,0 +1,128 @@
+namespace tokentill
+
+test "local day, rolling week and calendar month use exclusive end dates" {
+    provide { std.sys.Clock.Fixed } {
+        let now = std.time.parse_rfc3339("2026-01-02T03:04:05Z")?
+        let day = span(.Day, now)
+        let week = span(.Week, now)
+        let month = span(.Month, now)
+        assert day.first == std.time.parse_rfc3339("2026-01-02T00:00:00Z")?.ns / 1_000_000
+        assert week.first == std.time.parse_rfc3339("2025-12-27T00:00:00Z")?.ns / 1_000_000
+        assert month.first == std.time.parse_rfc3339("2026-01-01T00:00:00Z")?.ns / 1_000_000
+        assert month.until == day.until && day.until == week.until
+        assert week.until - week.first == 7 * 86_400_000
+    }
+}
+
+test "chunked Claude records deduplicate assistant blocks and split cache writes" {
+    let log = Transcript {}
+    let lines = Lines { tail: std.bytes.Bytes.new() }
+    let text = r#"{"type":"assistant","timestamp":"2026-01-02T01:00:00Z","message":{"id":"unique","model":"claude-opus-5-6","usage":{"input_tokens":1000000,"output_tokens":1000000,"cache_read_input_tokens":1000000,"cache_creation_input_tokens":2000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#
+    feed(mut log, .Claude, mut lines, text[0..28])
+    feed(mut log, .Claude, mut lines, text[28..text.len()])
+    feed(mut log, .Claude, mut lines, "\n$text\n")
+    assert log.entries.len() == 2
+    let first = log.entries[0].at
+    let scan = Scan {
+        report: Report { period: "Today", scanned_at: "" },
+        range: Span { first, until: first + 1 }, cache: "",
+    }
+    include_entries(mut scan, log.entries)
+    assert scan.report.messages == 1
+    assert money(scan.report.cost) == "$$37.20"
+    assert !std.json.encode(log.entries).contains("unique")
+    scan.range = Span { first: first - 1, until: first }
+    scan.seen = Set.new<u64>()
+    include_entries(mut scan, log.entries)
+    assert scan.report.messages == 1
+}
+
+test "Codex compressed sessions, repeated counters and cached tokens" {
+    provide { std.sys.MemFs } {
+        let requests = std.sync.Channel.new<Request>(0)
+        defer std.sync.Channel.release(move requests)
+        let context = r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#
+        let event = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":10200},"last_token_usage":{"input_tokens":10000,"cached_input_tokens":5000,"output_tokens":200}}}}"#
+        let raw = "$context\n$event\n$event"
+        std.sys.Fs.write("test.jsonl.zst", std.compress.zstd.compress(raw))?
+        let log = read_log("test.jsonl.zst", .Codex, requests)?
+        assert log.entries.len() == 1
+        assert log.entries[0].model == "gpt-5.4"
+        assert (log.entries[0].cost ?? 0.0) == 0.01675
+    }
+}
+
+test "Gemini includes thoughts and OpenClaw prefers recorded cost" {
+    let log = Transcript {}
+    let text = r#"{"messages":[{"timestamp":"2026-01-01T00:00:00Z","type":"gemini","model":"gemini-2.5-flash","tokens":{"input":1000000,"cached":500000,"thoughts":500000,"output":500000}}]}"#
+    gemini_log(mut log, std.json.Cursor.new(text))?
+    assert (log.entries[0].cost ?? 0.0) == 2.665
+    line(mut log, .OpenClaw, r#"{"timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","model":"custom","provider":"local","usage":{"cost":{"total":0.12}}}}"#)
+    assert (log.entries[1].cost ?? 0.0) == 0.12
+}
+
+test "both OpenCode schemas and OpenClaw SQLite respect the requested period" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tokentill")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("usage.sqlite")?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(r#"CREATE TABLE session_message(id TEXT,type TEXT,time_created INTEGER,data TEXT); CREATE TABLE message(id TEXT,time_created INTEGER,data TEXT); CREATE TABLE transcript_events(created_at INTEGER,event_json TEXT);"#)?
+            let _ = db.exec(r#"INSERT INTO session_message VALUES('copied','assistant',1,'{"model":{"id":"a","providerID":"p"},"cost":1.25,"tokens":{}}'),('outside','assistant',3,'{"model":{"id":"a","providerID":"p"},"cost":100,"tokens":{}}');"#)?
+            let _ = db.exec(r#"INSERT INTO message VALUES('original',2,'{"role":"assistant","providerID":"p","modelID":"a","tokens":{},"cost":2}'),('copied',1,'{"role":"assistant","providerID":"p","modelID":"a","tokens":{},"cost":50}');"#)?
+            let _ = db.exec(r#"INSERT INTO transcript_events VALUES(1,'{"message":{"role":"assistant","model":"a","provider":"q","usage":{"cost":{"total":3.5}}}}');"#)?
+        }
+        let report = Report { period: "Today", scanned_at: "" }
+        let range = Span { first: 1, until: 3 }
+        database(mut report, path, range, false)?
+        database(mut report, path, range, true)?
+        assert report.messages == 3
+        assert report.rows.len() == 2
+        assert report.cost == 6.75
+    }
+}
+
+test "OpenCode without a recorded cost uses token counts when priced" {
+    let tokens = r#"{"input":1000000,"output":0,"cache":{"read":1000000,"write":1000000}}"#
+    assert (token_price("claude-opus-5-6", tokens)? ?? 0.0) == 9.2
+    assert token_price("custom", tokens)?.is_none()
+    assert token_price("gpt-5", "{}")?.is_none()
+}
+
+test "cache TTL, midnight, invalid data and live stale-while-refresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let t = std.time.parse_rfc3339("2026-01-02T00:00:00Z")?
+        let range = span(.Day, t)
+        let snapshot = Snapshot {
+            first: range.first, until: range.until,
+            report: Report { period: "Today", scanned_at: std.time.format_rfc3339(t), messages: 12 },
+        }
+        std.sys.Fs.make_dir_all("/cache")?
+        save("/cache/day.json", std.json.encode(snapshot))?
+        assert cached("/cache", .Day, t, false).is_some()
+        let later = std.time.Timestamp { ns: t.ns + 900_000_000_000 }
+        assert cached("/cache", .Day, later, false).is_none()
+        assert cached("/cache", .Day, later, true).is_some()
+        let tomorrow = std.time.Timestamp { ns: t.ns + 86_400_000_000_000 }
+        assert cached("/cache", .Day, tomorrow, true).is_none()
+        save("/cache/day.json", "{")?
+        assert cached("/cache", .Day, t, true).is_none()
+    }
+}
+
+test "changed files invalidate cached usage and unreadable entries are ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/source", "original")?
+        let info = std.sys.Fs.stat("/source")?
+        let file = FileCache { modified: info.modified.ns, size: info.len, entries: [] }
+        save("/cache", std.json.encode(file))?
+        assert previous_entries("/cache", info).is_some()
+        std.sys.write_text("/source", "changed size")?
+        assert previous_entries("/cache", std.sys.Fs.stat("/source")?).is_none()
+        assert previous_entries("/cache", std.sys.Stat { modified: std.time.Timestamp { ns: 10 }, ..info }).is_none()
+        save("/cache", "{")?
+        assert previous_entries("/cache", info).is_none()
+    }
+}

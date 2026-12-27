@@ -1,0 +1,8 @@
+namespace tokentill.gui
+
+// Ignore arguments supplied by file managers at launch.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks } {
+        tokentill.launch_desktop()
+    }
+}

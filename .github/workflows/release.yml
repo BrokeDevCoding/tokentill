@@ -1,0 +1,143 @@
+name: Build TokenTill
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the version in package.blood after all builds pass
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-arm64
+            sha: 092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            sha: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+            gpu: x86_64
+            gpu_sha: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            sha: 668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9
+            gpu: aarch64
+            gpu_sha: 015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
+          - runner: windows-2025
+            platform: windows-x86_64
+            sha: 4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-19 lld-19 libwayland-dev libxcb1-dev libxcb-randr0-dev \
+            libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            libvulkan1 mesa-vulkan-drivers desktop-file-utils patchelf xvfb xauth
+          curl -fsSL --retry 3 https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-${{ matrix.gpu }}-release.zip -o gpu.zip
+          echo '${{ matrix.gpu_sha }}  gpu.zip' | sha256sum -c -
+          sudo unzip -oq gpu.zip 'include/*' lib/libwgpu_native.so -d /usr/local
+          sudo ldconfig
+          echo 'BLOOD_CC=/usr/bin/clang-19' >> "$GITHUB_ENV"
+          echo '/usr/lib/llvm-19/bin' >> "$GITHUB_PATH"
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-${{ matrix.platform }}.tar.gz -o blood.tar.gz
+          echo '${{ matrix.sha }}  blood.tar.gz' | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Install Blood and configure MSVC
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cd $env:RUNNER_TEMP
+          $url = 'https://raw.githubusercontent.com/anomalyco/blood/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/tools/install/install.ps1'
+          Invoke-WebRequest $url -OutFile install.ps1
+          if ((Get-FileHash install.ps1).Hash -ne 'd9d321a1b85fa34f6dd2ba8ebcf2ab4229d657381c043e84cebd7d6b281574df') { throw 'Invalid installer' }
+          ./install.ps1 -Version 0.0.24 -ExpectedSha256 '${{ matrix.sha }}' -InstallRoot "$env:RUNNER_TEMP\toolchain" -NoPathUpdate
+          "$env:RUNNER_TEMP\toolchain\bin" >> $env:GITHUB_PATH
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          "LIB=$env:LIB" >> $env:GITHUB_ENV
+          "INCLUDE=$env:INCLUDE" >> $env:GITHUB_ENV
+          (Get-Command editbin.exe).Source | Split-Path >> $env:GITHUB_PATH
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+          Invoke-WebRequest https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe -OutFile rcedit.exe
+          if ((Get-FileHash rcedit.exe).Hash -ne '3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a') { throw 'Invalid rcedit' }
+          "RCEDIT=$((Resolve-Path rcedit.exe).Path)" >> $env:GITHUB_ENV
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - name: Check, test and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a blood test --engine native
+          else
+            blood test --engine native
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a python3 release/package.py
+          else
+            python3 release/package.py
+          fi
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: downloads-${{ matrix.platform }}
+          path: dist/*/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' || (inputs.publish && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: downloads-*
+          path: downloads
+          merge-multiple: true
+      - name: Publish all eight downloads and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F '"' '/^    version:/ {print $2}' package.blood)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == "refs/tags/v$version" ]]
+          cd "downloads/$version"
+          files=(TokenTill-Desktop-"$version"-{macOS-universal.zip,windows-amd64.zip,linux-amd64.deb,linux-arm64.deb}
+                 tokentill-cli-"$version"-{macOS-universal.zip,windows-amd64.zip,linux-amd64.tar.gz,linux-arm64.tar.gz})
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$version" -f sha="$GITHUB_SHA"
+          fi
+          gh release create "v$version" --verify-tag --title "TokenTill v$version" \
+            --notes-file "$GITHUB_WORKSPACE/release/notes.md" "${files[@]}" SHA256SUMS.txt
