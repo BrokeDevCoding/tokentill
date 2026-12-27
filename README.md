@@ -10,6 +10,18 @@ TokenTill reads local usage records, including SQLite databases and compressed l
 
 ## Install
 
+### Homebrew
+
+```sh
+brew tap BrokeDevCoding/tap
+brew install --cask tokentill-desktop   # desktop app (macOS)
+brew install tokentill                  # command-line app (macOS and Linux)
+```
+
+Update with `brew upgrade`. If Homebrew asks you to trust the tap first, run `brew trust BrokeDevCoding/tap`. The packages come from this repository's releases, and the [tap](https://github.com/BrokeDevCoding/homebrew-tap) records their SHA-256 digests.
+
+### Direct download
+
 Download **TokenTill-Desktop** or **tokentill-cli** from [GitHub Releases](https://github.com/BrokeDevCoding/tokentill/releases/latest).
 
 * **macOS 15 or newer:** Unzip the universal build and drag TokenTill.app into Applications. It contains Apple Silicon and Intel executables.
@@ -53,7 +65,7 @@ The check uses the operating system's `curl` to request public release metadata 
 * **Desktop:** Click **Check for updates**, then **Download** when a newer version appears. If the check fails, **Open releases** takes you to GitHub.
 * **CLI:** Run `tokentill --version`, `tokentill --check-update` or `tokentill --update`. In the live view press `U` to check or download the version shown.
 
-Downloads open in your browser. Quit TokenTill and replace the old app or CLI folder with the extracted copy. On Linux, install the new `.deb` over the old one. TokenTill never runs a downloaded executable automatically.
+If you installed with Homebrew, run `brew upgrade` instead. Otherwise, downloads open in your browser. Quit TokenTill and replace the old app or CLI folder with the extracted copy. On Linux, install the new `.deb` over the old one. TokenTill never runs a downloaded executable automatically.
 
 ## Local data sources
 
