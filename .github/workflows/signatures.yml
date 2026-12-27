@@ -1,8 +1,7 @@
 name: Check pull request signatures
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, edited]
+  push:
 
 # Use only GitHub metadata from the base repository. Never check out, run, or
 # interpolate code from a contributor's branch in this privileged workflow.
