@@ -40,9 +40,11 @@ priv fn columns(mut v: ui.View<Action>, key: str, item: Option<Row>) {
     v.row(key, ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
         let provider = if item is .Some(row) { provider_name(row.provider) } else { "PROVIDER" }
         let model = if item is .Some(row) { model_name(row.model) } else { "MODEL" }
+        let tokens = if item is .Some(row) { token_count(row.tokens) } else { "TOKENS" }
         let cost = if item is .Some(row) { row_cost(row) } else { "ESTIMATED COST" }
         v.text_box("provider", provider, .Fixed(145.0), .Hug, style)
         v.text_box("model", model, .Fill, .Hug, style)
+        v.text_box("tokens", tokens, .Fixed(82.0), .Hug, number)
         v.text_box("cost", cost, .Fixed(118.0), .Hug, number)
     }
 }

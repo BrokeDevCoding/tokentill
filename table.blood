@@ -15,22 +15,25 @@ priv fn table(report: Report, width: u64 = std.u64.MAX, offset: u64 = 0, limit: 
     let providers: u64 = 8
     let models = std.num.max(messages.len(), 5)
     let costs = std.num.max(money(report.cost).len(), 14)
+    let tokens: u64 = 7
+    let total_tokens: u64 = 0
     for row in report.rows {
+        total_tokens += row.tokens
         providers = std.num.max(providers, provider_name(row.provider).str_width())
         models = std.num.max(models, model_name(row.model).str_width())
     }
     providers = std.num.min(providers, width / 3)
-    models = std.num.min(models, width - providers - costs - 4)
+    models = std.num.min(models, width - providers - tokens - costs - 6)
     let line = ""
-    for _ in 0..(providers + models + costs + 4) { line.push("─") }
+    for _ in 0..(providers + models + tokens + costs + 6) { line.push("─") }
     let out = "$APP_NAME · ${report.period}\n\n"
-    out.push("${pad("Provider", providers)}  ${pad("Model", models)}  ${pad("Estimated cost", costs, true)}\n$line\n")
+    out.push("${pad("Provider", providers)}  ${pad("Model", models)}  ${pad("Tokens", tokens, true)}  ${pad("Estimated cost", costs, true)}\n$line\n")
     let end = offset + std.num.min(report.rows.len() - offset, limit)
     for i in offset..end {
         let row = report.rows[i]
-        out.push("${pad(provider_name(row.provider), providers)}  ${pad(model_name(row.model), models)}  ${pad(row_cost(row), costs, true)}\n")
+        out.push("${pad(provider_name(row.provider), providers)}  ${pad(model_name(row.model), models)}  ${pad(token_count(row.tokens), tokens, true)}  ${pad(row_cost(row), costs, true)}\n")
     }
-    out.push("$line\n${pad("Total", providers)}  ${pad(messages, models)}  ${pad(money(report.cost), costs, true)}")
+    out.push("$line\n${pad("Total", providers)}  ${pad(messages, models)}  ${pad(token_count(total_tokens), tokens, true)}  ${pad(money(report.cost), costs, true)}")
     if offset > 0 || end < report.rows.len() {
         out.push("\n${offset + 1}–$end of ${report.rows.len()} · ↑/↓ scroll")
     }

@@ -16,6 +16,7 @@ priv struct Row {
     provider: str
     model: str
     cost: f64
+    tokens: u64 = 0
     priced: bool = true
 }
 
@@ -60,6 +61,14 @@ priv const WARNING: str = "Some usage or prices are missing."
 
 priv fn row_cost(row: Row) -> str {
     if row.priced { money(row.cost) } else { "Unpriced" }
+}
+
+priv fn token_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (value, unit) = if n < 1_000_000 { (n.to_f64() / 1.0e3, "K") }
+        else if n < 1_000_000_000 { (n.to_f64() / 1.0e6, "M") } else { (n.to_f64() / 1.0e9, "B") }
+    let tenths = (value * 10.0).round().to_u64()
+    if tenths >= 1000 || tenths % 10 == 0 { "${tenths / 10}$unit" } else { "${tenths / 10}.${tenths % 10}$unit" }
 }
 
 priv fn money(cost: f64) -> str {
