@@ -79,7 +79,7 @@ priv fn draw(_id: u64, state: Dashboard, mut v: ui.View<Action>) {
         if state.report is .Some(report) {
             v.row("summary", ui.Box { gap: 15.0, align: .Center }) { mut v =>
                 v.text("amount", money(report.cost), amount)
-                v.text("messages", "Estimated USD  ·  ${report.messages} messages", muted)
+                v.text("messages", "Estimated USD  ·  ${report.messages} messages  ·  ${token_count(report.tokens)} tokens", muted)
             }
             columns(mut v, "labels", .None)
             v.scroll("models", ui.Box { h: .Fill }) { mut v =>

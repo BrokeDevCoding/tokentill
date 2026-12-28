@@ -31,7 +31,7 @@ priv fn sql_text(value: bsqlite.OwnedVal) -> str {
     if value is .Text(bytes) { std.text.from_utf8(bytes) ?? "" } else { "" }
 }
 
-priv fn token_price(model: str, text: str) -> Option<f64> fails { std.json.Bad } {
+priv fn db_tokens(text: str) -> Option<Tokens> fails { std.json.Bad } {
     let u = std.json.Cursor.new(text)
     if u.opt_field("input")?.is_none() && u.opt_field("output")?.is_none() { return .None }
     let read = u.u64_or("cacheRead", 0)?
@@ -40,8 +40,9 @@ priv fn token_price(model: str, text: str) -> Option<f64> fails { std.json.Bad }
         read = cache.u64_or("read", 0)?
         write = cache.u64_or("write", 0)?
     }
-    estimate(model, Tokens {
+    .Some(Tokens {
         input: u.u64_or("input", 0)?, output: u.u64_or("output", 0)?, read, write,
+        reasoning: u.u64_or("reasoning", 0)?,
     })
 }
 
@@ -55,12 +56,13 @@ priv fn read_rows(mut report: Report, rows: bsqlite.RowSet, mut ids: Set<str>) {
             report.partial = true
             continue
         }
+        let tokens: Option<Tokens> = db_tokens(sql_text(row.vals[4])) ?? .None
         let cost: Option<f64> = match row.vals[2] {
             .Real(v) => .Some(v),
             .Int(v) => .Some(v.to_f64()),
-            _ => token_price(model, sql_text(row.vals[4])) ?? .None,
+            _ => if tokens is .Some(t) { estimate(model, t) } else { .None },
         }
-        record(mut report, provider, model, cost)
+        record(mut report, provider, model, cost, if tokens is .Some(t) { token_total(t) } else { 0 })
     }
 }
 

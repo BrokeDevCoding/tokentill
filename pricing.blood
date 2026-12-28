@@ -9,6 +9,13 @@ priv struct Tokens {
     read: u64 = 0
     write: u64 = 0
     hour: u64 = 0
+    reasoning: u64 = 0
+}
+
+// Everything the model processed or produced, for display. Prices ignore reasoning
+// tokens because clients that report them bill them as output.
+priv fn token_total(t: Tokens) -> u64 {
+    t.input + t.output + t.read + t.write + t.hour + t.reasoning
 }
 
 priv fn estimate(model: str, t: Tokens) -> Option<f64> {

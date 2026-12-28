@@ -30,6 +30,7 @@ test "chunked Claude records deduplicate assistant blocks and split cache writes
     include_entries(mut scan, log.entries)
     assert scan.report.messages == 1
     assert money(scan.report.cost) == "$$37.20"
+    assert scan.report.tokens == 5_000_000 && scan.report.rows[0].tokens == 5_000_000
     assert !std.json.encode(log.entries).contains("unique")
     scan.range = Span { first: first - 1, until: first }
     scan.seen = Set.new<u64>()
@@ -85,10 +86,12 @@ test "both OpenCode schemas and OpenClaw SQLite respect the requested period" {
 }
 
 test "OpenCode without a recorded cost uses token counts when priced" {
-    let tokens = r#"{"input":1000000,"output":0,"cache":{"read":1000000,"write":1000000}}"#
-    assert (token_price("claude-opus-5-6", tokens)? ?? 0.0) == 9.2
-    assert token_price("custom", tokens)?.is_none()
-    assert token_price("gpt-5", "{}")?.is_none()
+    let text = r#"{"input":1000000,"output":0,"reasoning":250000,"cache":{"read":1000000,"write":1000000}}"#
+    let tokens = db_tokens(text)?.get()?
+    assert (estimate("claude-opus-5-6", tokens) ?? 0.0) == 9.2
+    assert estimate("custom", tokens).is_none()
+    assert token_total(tokens) == 3_250_000
+    assert db_tokens("{}")?.is_none()
 }
 
 test "cache TTL, midnight, invalid data and live stale-while-refresh" {

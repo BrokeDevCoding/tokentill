@@ -2,7 +2,7 @@ namespace tokentill
 
 priv fn sample() -> Report fails { std.json.Bad } {
     let rows = std.json.decode<Vec<Row>>(r#"[{"provider":"anthropic","model":"claude-opus-5-6","tokens":48300000,"cost":3.3916},{"provider":"openai","model":"gpt-6.3-astra","tokens":21700000,"cost":1.9616},{"provider":"ollama","model":"qwen2.5-coder:7b","tokens":3450000,"cost":0.0102},{"provider":"ollama_cloud","model":"deepseek-v4.1-flash:1214","tokens":1820000,"cost":0.0101},{"provider":"ollama","model":"glm-5.2:cloud","tokens":96400,"cost":0}]"#)?
-    Report { period: "Today", scanned_at: "2026-12-26T12:05:00Z", rows, messages: 123, cost: 5.3735, partial: true }
+    Report { period: "Today", scanned_at: "2026-12-26T12:05:00Z", rows, messages: 123, tokens: 75_366_400, cost: 5.3735, partial: true }
 }
 
 test "failed refresh retains the last report until the period changes" {
@@ -93,4 +93,12 @@ test "live view shows the cached period and ignores a superseded scan" {
         advance(mut state, "/cache", requests, results)
         assert state.generation > week
     }
+}
+
+test "token column keeps every row inside the smallest supported pane" {
+    let report = sample()?
+    for line in table(report, 42).lines() {
+        assert line.str_width() <= 42
+    }
+    assert table(report, 42).contains("75.4M")
 }

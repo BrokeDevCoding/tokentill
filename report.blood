@@ -25,28 +25,31 @@ priv struct Report {
     period: str
     rows: Vec<Row> = []
     messages: u64 = 0
+    tokens: u64 = 0
     cost: f64 = 0.0
     partial: bool = false
     scanned_at: str
 }
 
-priv fn record(mut report: Report, provider: str, model: str, amount: Option<f64>) {
+priv fn record(mut report: Report, provider: str, model: str, amount: Option<f64>, tokens: u64 = 0) {
     let cost = amount ?? 0.0
     if !cost.is_finite() || cost < 0.0 || cost > 1.0e16 {
         report.partial = true
         return
     }
     report.messages += 1
+    report.tokens = report.tokens.saturating_add(tokens)
     report.cost += cost
     report.partial = report.partial || amount.is_none()
     for row in mut report.rows {
         if row.provider == provider && row.model == model {
             row.cost += cost
+            row.tokens = row.tokens.saturating_add(tokens)
             row.priced = row.priced || amount.is_some()
             return
         }
     }
-    report.rows.push(Row { provider: provider.clone(), model: model.clone(), cost, priced: amount.is_some() })
+    report.rows.push(Row { provider: provider.clone(), model: model.clone(), cost, tokens, priced: amount.is_some() })
 }
 
 priv fn sort_report(mut report: Report) {

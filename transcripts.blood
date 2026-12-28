@@ -9,6 +9,7 @@ priv struct Usage {
     provider: str
     model: str
     cost: Option<f64>
+    tokens: u64 = 0
     fingerprint: u64 = 0
 }
 
@@ -51,7 +52,7 @@ priv fn claude_line(mut log: Transcript, doc: std.json.Cursor) fails { std.json.
     let id = msg.str_or("id", "")?
     log.entries.push(Usage {
         at: timestamp(doc)?, provider: "anthropic", model: model.clone(),
-        cost: estimate(model, tokens), fingerprint: fingerprint(id),
+        cost: estimate(model, tokens), tokens: token_total(tokens), fingerprint: fingerprint(id),
     })
 }
 
@@ -87,7 +88,7 @@ priv fn codex_line(mut log: Transcript, doc: std.json.Cursor) fails { std.json.B
     let key = if log.session == 0 { 0 } else { std.hash.xxh64("$at:${log.previous}", log.session) }
     log.entries.push(Usage {
         at, provider: log.provider.clone(), model: model.clone(), fingerprint: key,
-        cost: estimate(model, tokens),
+        cost: estimate(model, tokens), tokens: token_total(tokens),
     })
 }
 
@@ -106,7 +107,7 @@ priv fn gemini_log(mut log: Transcript, doc: std.json.Cursor) fails { std.json.B
         }
         log.entries.push(Usage {
             at: timestamp(msg)?, provider: "google", model: model.clone(),
-            cost: estimate(model, tokens), fingerprint: fingerprint(msg.str_or("id", "")?),
+            cost: estimate(model, tokens), tokens: token_total(tokens), fingerprint: fingerprint(msg.str_or("id", "")?),
         })
     }
 }
@@ -125,6 +126,7 @@ priv fn claw_line(mut log: Transcript, doc: std.json.Cursor) fails { std.json.Ba
     log.entries.push(Usage {
         at: timestamp(doc)?, provider: msg.str_or("provider", "unknown")?, model: model.clone(),
         cost: if recorded.is_some() { recorded } else { estimate(model, tokens) },
+        tokens: token_total(tokens),
         fingerprint: fingerprint(doc.str_or("id", "")?),
     })
 }

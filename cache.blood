@@ -52,7 +52,7 @@ priv fn paths() -> Option<Paths> needs { std.sys.Env } {
     // A profile switch must never display another profile's snapshot.
     let profile: Vec<str> = [home, dirs.opencode.clone(), dirs.claude.clone(), dirs.codex.clone(), dirs.gemini.clone()]
     // Bump this revision when the cache schema or the built-in rates change.
-    dirs.cache = "$cache/tokentill/v2/${std.hash.xxh64(std.json.encode(profile), 0)}"
+    dirs.cache = "$cache/tokentill/v3/${std.hash.xxh64(std.json.encode(profile), 0)}"
     .Some(dirs)
 }
 

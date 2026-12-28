@@ -43,7 +43,7 @@ priv fn include_entries(mut scan: Scan, entries: Vec<Usage>) {
         if e.at <= 0 { scan.report.partial = true }
         if e.at < scan.range.first || e.at >= scan.range.until { continue }
         if e.fingerprint != 0 && !scan.seen.insert(e.fingerprint) { continue }
-        record(mut scan.report, e.provider, e.model, e.cost)
+        record(mut scan.report, e.provider, e.model, e.cost, e.tokens)
     }
 }
 

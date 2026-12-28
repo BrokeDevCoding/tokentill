@@ -91,6 +91,8 @@ Cache files live under `~/.cache/tokentill` or `$XDG_CACHE_HOME/tokentill`. Toke
 
 Costs are USD estimates. TokenTill uses the cost recorded by OpenCode and OpenClaw, including explicit zeroes. For token-only records it uses a built-in [rate table](pricing.blood), based on the [LiteLLM price catalog](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json). Rates ship with the executable and can go stale. Actual bills can differ because of subscriptions, discounts or model variants.
 
+The **Tokens** column counts every token a model processed or produced: input, output, cache reads and writes, and reasoning tokens where a client records them. Cache reads can make this much larger than the visible conversation. Each row and the report carry a `tokens` count in JSON. Rows from clients that don't record tokens add zero.
+
 Rows without a known price show `Unpriced` (`priced: false` in JSON). Those messages count toward usage but add nothing to the estimate. `partial: true` warns of missing prices or skipped records. TokenTill sums unrounded costs before formatting each amount, so displayed rows can differ from the total by a cent.
 
 ## Submitting a pull request

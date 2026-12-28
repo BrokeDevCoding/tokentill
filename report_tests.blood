@@ -8,9 +8,9 @@ test "progress moves immediately and counts elapsed seconds" {
 
 test "combine clients before rounding, preserve providers and flag unpriced models" {
     let report = Report { period: "Today", scanned_at: "" }
-    record(mut report, "p", "m", .Some(0.004))
-    record(mut report, "p", "m", .Some(0.004))
-    record(mut report, "q", "m", .Some(2.5))
+    record(mut report, "p", "m", .Some(0.004), 1500)
+    record(mut report, "p", "m", .Some(0.004), 2500)
+    record(mut report, "q", "m", .Some(2.5), 1_234_567)
     record(mut report, "q", "other", .None)
     sort_report(mut report)
     assert report.rows.len() == 3
@@ -20,6 +20,11 @@ test "combine clients before rounding, preserve providers and flag unpriced mode
     assert table(report).contains("4 messages")
     assert table(report).contains("$$2.51")
     assert table(report).contains("Unpriced")
+    assert report.tokens == 1_238_567 && report.rows[1].tokens == 4000
+    assert table(report).contains("1.2M")
+    assert token_count(999) == "999" && token_count(1000) == "1K" && token_count(1250) == "1.3K"
+    assert token_count(999_950) == "1000K" || token_count(999_950) == "1M"
+    assert token_count(2_000_000_000) == "2B"
 }
 
 test "period and output arguments" {
